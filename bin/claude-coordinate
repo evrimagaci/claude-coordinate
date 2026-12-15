@@ -34,6 +34,7 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
 sys.path.insert(0, "/mnt/ssd2/projects/org/bin")
 import orgmain  # the one rule for "which session is main" (org main, fleet connection review 2026-10-24)
@@ -141,6 +142,16 @@ def collect(n=None, include_stale=False):
 
 
 def resolve(target):
+    # a session id of a bot on a cswap slot: its transcript is under that slot, not ~/.claude/projects (bot-ops 11-16:
+    # support-loop's id fallback to a builder whose channel was down died with exit 1, not a quiet 75)
+    if re.fullmatch(r"[0-9a-f]{8}[0-9a-f-]*", target.lower()):
+        fs = {f for f in glob.glob(os.path.expanduser(f"~/.local/share/claude-swap/sessions/*/projects/*/{target.lower()}*.jsonl"))
+              if UUID_RE.match(os.path.basename(f))}   # scan-ok: one id, two levels
+        if len({os.path.basename(f) for f in fs}) == 1:
+            path = max(fs, key=os.path.getmtime)
+            cwd, gist = session_meta(path)
+            return {"path": path, "sid": os.path.basename(path)[:-6], "mtime": os.path.getmtime(path), "cwd": cwd,
+                    "gist": gist, "busy": False, "proc": bool(cwd and cwd in claude_proc_cwds())}
     rows = collect(include_stale=True)
     hits = [r for r in rows if r["sid"].startswith(target.lower())]
     if len(hits) == 1:
@@ -157,7 +168,17 @@ def resolve(target):
     # (2026-10-20) a message to /home/cmb went to the freshest session there, a bot, instead of cmb's main tab.
     # Bots are addressed by session id (fleet msg), so they rank last here. Rows are already freshest first.
     sids = set(bots().values())
-    return min(hits, key=lambda r: r["sid"] in sids)
+    return min(hits, key=lambda r: (r["sid"] in sids, sdk_run(r["path"])))   # a scripted `claude -p` run ranks last
+
+
+def sdk_run(path):
+    """Did this transcript start as a `claude -p` run (entrypoint sdk-cli on its first lines: a triage or cron run)?"""
+    try:
+        with open(path, errors="replace") as f:
+            m = re.search(r'"entrypoint":"([\w-]+)"', f.read(65536))
+        return bool(m) and m[1] == "sdk-cli"
+    except OSError:
+        return False
 
 
 def bots():
@@ -601,6 +622,18 @@ def stuck(b):
     return os.path.exists(os.path.expanduser(f"~/.local/state/fleet/{b}.wakefail"))
 
 
+def note_for(b, msg, sender):
+    """--note to a held, stuck or parked bot: append to its notes file and stop. No fleet msg, no resume: a note
+    wakes no one (cio-bot 12-14: the fall-through to to_held queued a real wake)."""
+    key = re.sub(r"[^\w.-]", "_", b)
+    f = Path(os.path.expanduser(f"~/.local/state/coordinate/notes/{key}.jsonl"))
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with f.open("a") as fh:
+        fh.write(json.dumps({"at": time.strftime("%m-%d %H:%M"), "from": sender or fleet_name(own_claude_pid() or os.getpid()), "text": msg[:300]}) + "\n")
+    print(f"noted for {b}: shown with its next message, no wake")
+    sys.exit(0)
+
+
 def to_held(b, msg, sender):
     """A held or stuck bot's message goes through fleet msg: it queues there (an [urgent] line from main or cto-bot
     wakes a held one)."""
@@ -644,7 +677,7 @@ def log_send(args, at, rc):
         if not frm and (me := own_claude_pid()) and ((n := fleet_name(me)) == "main" or n in bots()):
             frm = n
         line = json.dumps({"at": at, "via": "claude-coordinate", "from": frm, "to": SENT["to"],
-                           "board": m and m.group(2), "tag": m.group(1) if m else "none",
+                           "board": m and m.group(2), "tag": m.group(1) if m else "none", "note": bool(getattr(args, "note", False)),
                            "chars": len(msg), "head": msg[:120], "rc": rc}, ensure_ascii=False) + "\n"
         fd = os.open(SENDS, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
@@ -672,7 +705,24 @@ def cmd_send(args):
             args.target, t = n, n.lower()
     def send(c):
         SENT["to"] = fleet_name(c["pid"])
-        send_via_channel(c, msg, wait=not args.no_wait, one_way=args.one_way, frm=args.sender)
+        key = re.sub(r"[^\w.-]", "_", SENT["to"] or str(c["pid"]))
+        f = Path(os.path.expanduser(f"~/.local/state/coordinate/notes/{key}.jsonl"))
+        if args.note:   # no wake: the line waits for the target's next real message
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with f.open("a") as fh:
+                fh.write(json.dumps({"at": time.strftime("%m-%d %H:%M"), "from": args.sender or fleet_name(own_claude_pid() or os.getpid()), "text": msg[:300]}) + "\n")
+            print(f"noted for {SENT['to'] or c['pid']}: shown with its next message, no wake")
+            return
+        m = msg
+        if f.exists():
+            try:
+                held = [json.loads(l) for l in f.read_text().splitlines() if l.strip()][-10:]
+                f.unlink()
+                if held:
+                    m = "[notes while you were idle, no action needed: " + " | ".join(f"{h['at']} {h['from']}: {h['text']}" for h in held) + "]\n" + msg
+            except (OSError, ValueError):
+                pass
+        send_via_channel(c, m, wait=not args.no_wait, one_way=args.one_way, frm=args.sender)
     # "main", "cmb" (the home folder's name) or the home path is cmb's main session, as `org main` finds it (in tmux or
     # not). Bots that also run in ~ (bot-ops, bot-gpu) must not catch its messages. No main: exit 1, the caller queues.
     if t in ("main", os.path.basename(home).lower(), home.lower(), home.lower() + "/"):
@@ -680,12 +730,23 @@ def cmd_send(args):
             sys.exit("no main (org main finds none): queue the message and retry; never guess")
         send({"pid": m["pid"], "inbox": m["inbox"], "cwd": home})
         return
+    # A fleet bot's folder is that bot when nothing live runs there: a send to /mnt/data2/ea-hq with cto-bot held resumed
+    # ea-hq's old session on the default profile, a bot turn on main's home seat 16 for an hour (main 12-02 09:32).
+    if not any(t == (c.get("cwd") or "").lower().rstrip("/") for c in chans):
+        try:
+            own = {l.split("\t")[0] for l in open(BOTS_TSV) if l.count("\t") >= 3 and l.split("\t")[1].lower().rstrip("/") == t.rstrip("/")}
+        except OSError:
+            own = set()
+        if len(own) == 1:
+            t = own.pop()
     # A fleet bot's name, old or new, is the claude that runs under any of its names (fleet msg does the same by pid).
     if (ns := names(t)) & set(bots()):
         if hits := [c for c in chans if dash_n(c.get("pid")) in ns]:
             send(hits[0])
             return
         b = SENT["to"] = min(ns & set(bots()))
+        if args.note and (held(b) or stuck(b) or os.path.exists(os.path.expanduser(f"~/.local/state/fleet/{b}.parked"))):
+            note_for(b, msg, args.sender)
         if held(b) or stuck(b):
             to_held(b, msg, args.sender)
         if os.path.exists(os.path.expanduser(f"~/.local/state/fleet/{b}.parked")):
@@ -712,6 +773,15 @@ def cmd_send(args):
     # Target may be a session id whose project has a live channel. Several sessions can share a folder, so
     # take the channel whose process runs that very session; the folder alone decides only when one is there.
     r = resolve(args.target)
+    # never a scripted resume on the default profile of a session in a fleet bot's folder: it runs on main's home seat
+    try:
+        bcwd = {l.split("\t")[1].rstrip("/") for l in open(BOTS_TSV) if l.count("\t") >= 3}
+    except OSError:
+        bcwd = set()
+    if r["path"].startswith(os.path.expanduser("~/.claude/projects/")) and (r.get("cwd") or "").rstrip("/") in bcwd \
+            and not any(channel_sid(c) == r["sid"] for c in live_channels()):
+        print(f"session {r['sid'][:8]} sits on the default profile in a fleet bot's folder ({r['cwd']}); a resume would run on main's seat. Send to the bot by name.", file=sys.stderr)
+        sys.exit(75)
     SENT["to"] = next((n for n, s in bots().items() if s == r["sid"]), None) or f"session:{r['sid'][:8]}"
     chans = [c for c in live_channels() if c.get("cwd") and c["cwd"] == r.get("cwd")]
     own = [c for c in chans if channel_sid(c) == r["sid"]]
@@ -726,6 +796,8 @@ def cmd_send(args):
     # A bot's or main's session runs in its own claude: `claude -p --resume` would be a second writer on its transcript.
     # Its channel is down, so the caller retries later (exit 75).
     if parked := [n for n, s in bots().items() if s == r["sid"] and os.path.exists(os.path.expanduser(f"~/.local/state/fleet/{n}.parked"))]:
+        if args.note:
+            note_for(parked[0], msg, args.sender)
         if held(parked[0]) or stuck(parked[0]):
             to_held(parked[0], msg, args.sender)
         # fleet parked it (12 h with no turn): wake it on its own session; the caller's retry finds its channel up
@@ -736,6 +808,27 @@ def cmd_send(args):
     if r["sid"] in bots().values() or r["sid"] == ((orgmain.get() or {}).get("sid")):
         print(f"session {r['sid'][:8]} is a fleet bot's or main's and its channel is down; never resumed with "
               f"claude -p. Retry later.", file=sys.stderr)
+        sys.exit(75)
+    if sdk_run(r["path"]):
+        # a scripted run's own prompt binds it (main 11-18: an emails job resumed triage run acacda38, "do NOT send
+        # anything", which said 'not taken'; cmb's mail waited 2 h): a fresh run in the project takes the job instead,
+        # detached, with only the project's CLAUDE.md and the message; it answers with org ack
+        log = os.path.expanduser(f"~/.local/state/claude-coordinate/fresh-{os.path.basename(r['cwd'] or 'home')}-{int(time.time())}.log")
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        subprocess.Popen(["claude", "-p", msg], cwd=r["cwd"] or home, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=open(log, "w"), stderr=subprocess.STDOUT)
+        print(f"-> {args.target!r} has no live interactive session (newest is scripted run {r['sid'][:8]}): started a fresh "
+              f"run in {r['cwd']}; log {log}", file=sys.stderr)
+        return
+    # One resumer per session: the check below and the start are not one step, so two sends in the same second both
+    # passed it (org check 12-02 09:00: two -p --resume on ea-hq's session). The lock lives as long as this process.
+    import fcntl
+    os.makedirs(os.path.expanduser("~/.local/state/claude-coordinate"), exist_ok=True)
+    lk = open(os.path.expanduser(f"~/.local/state/claude-coordinate/resume-{r['sid']}.lock"), "w")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"session {r['sid'][:8]} is being resumed by another send now; retry when it ends.", file=sys.stderr)
         sys.exit(75)
     if w := resumer(r["sid"]):   # a live `claude --resume <sid>` is a writer for sure: --force never adds a second one
         print(f"session {r['sid'][:8]} runs now in pid {w} (claude --resume); a second writer would interleave its "
@@ -775,6 +868,8 @@ def main():
     p.add_argument("--force", action="store_true", help="send even if the session looks mid-turn")
     p.add_argument("--no-wait", action="store_true", help="return once delivered to a live channel; do not wait for the reply")
     p.add_argument("--one-way", action="store_true", help="a notice: no reply_to, no reply expected (notifier pushes)")
+    p.add_argument("--note", action="store_true", help="a no-wake notice (thanks, a window ended): held for the target and "
+                   "shown at the top of its next real message; it never starts a turn (cto-bot Fable review 11-14)")
     p.add_argument("--from", dest="sender", help="sender name for a script without a claude or tmux (default: fleet name)")
     p.set_defaults(fn=cmd_send)
     p = sub.add_parser("forward", help="deliver replies to senders' inboxes (coordinate-replies.service)")
